@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>DMA Zone Editor - Draw Your Polygons</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- Leaflet CSS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css" />
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        html, body {
+            height: 100%;
+            width: 100%;
+        }
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #f0f2f5;
+        }
+        /* Map takes full page */
+        #map {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+            background: #e8e8e8;
+        }
+        /* Control panel - floating on top */
+        .controls {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            z-index: 1000;
+            background: white;
+            padding: 15px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+            min-width: 250px;
+            max-width: 280px;
+            max-height: 90vh;
+            overflow-y: auto;
+        }
+        .controls h4 {
+            margin-bottom: 12px;
+            color: #1e3a8a;
+            font-size: 16px;
+        }
+        .controls select, .controls button {
+            width: 100%;
+            margin: 6px 0;
+            padding: 8px 12px;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 13px;
+        }
+        .controls select {
+            border: 1px solid #ddd;
+            background: white;
+        }
+        .controls button {
+            background: #1976d2;
+            color: white;
+        }
+        .controls button:hover {
+            background: #1565c0;
+        }
+        .btn-danger { background: #d32f2f !important; }
+        .btn-success { background: #4caf50 !important; }
+        .btn-info { background: #ff9800 !important; }
+        .info {
+            font-size: 11px;
+            color: #666;
+            margin-top: 10px;
+            padding-top: 8px;
+            border-top: 1px solid #ddd;
+        }
+        .status {
+            margin-top: 10px;
+            padding: 6px;
+            background: #e3f2fd;
+            border-radius: 4px;
+            font-size: 11px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+    <div class="controls">
+        <h4>✏️ DMA Zone Editor</h4>
+        <select id="dmaSelect">
+            <option value="DMA-JFR">🔴 Jafar DMA (Red)</option>
+            <option value="DMA-YKA">🟢 Yeka DMA (Green)</option>
+            <option value="DMA-K1">🔵 K-1 DMA (Blue)</option>
+            <option value="DMA-2019">🟣 2019 DMA (Purple)</option>
+        </select>
+        <button id="drawBtn">✏️ Draw New Polygon</button>
+        <button id="editBtn">🖱️ Edit Current</button>
+        <button id="deleteBtn" class="btn-danger">🗑️ Delete Current</button>
+        <button id="saveBtn" class="btn-success">💾 Save to Server</button>
+        <button id="showCustomersBtn" class="btn-info">👥 Show Customers</button>
+        <button id="clearCustomersBtn">🗑️ Clear Customers</button>
+        <div class="info">
+            💡 <strong>Instructions:</strong><br>
+            1. Select DMA zone<br>
+            2. Click "Draw New Polygon"<br>
+            3. Click on map to add points<br>
+            4. Double-click to finish<br>
+            5. Click "Save to Server"
+        </div>
+        <div id="status" class="status">✅ Ready</div>
+    </div>
+
+    <!-- Leaflet JS -->
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
+    
+    <script>
+        // Wait for DOM to load
+        document.addEventListener('DOMContentLoaded', function() {
+            console.log('DOM loaded, initializing map...');
+            
+            // Check if Leaflet loaded
+            if (typeof L === 'undefined') {
+                console.error('Leaflet not loaded!');
+                document.getElementById('status').innerHTML = '❌ Error: Map library not loaded';
+                return;
+            }
+            
+            try {
+                // Initialize map - centered on Addis Ababa
+                var map = L.map('map').setView([9.01, 38.79], 14);
+                console.log('Map created');
+                
+                // Add base tile layer
+                L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OSM</a> contributors',
+                    subdomains: 'abcd',
+                    maxZoom: 19,
+                    minZoom: 10
+                }).addTo(map);
+                
+                console.log('Tile layer added');
+                
+                // Add scale bar
+                L.control.scale().addTo(map);
+                
+                var drawnItems = new L.FeatureGroup();
+                map.addLayer(drawnItems);
+                
+                var drawControl = new L.Control.Draw({
+                    edit: { featureGroup: drawnItems },
+                    draw: { 
+                        polygon: true, 
+                        polyline: false, 
+                        rectangle: false, 
+                        circle: false, 
+                        marker: false,
+                        circlemarker: false
+                    }
+                });
+                map.addControl(drawControl);
+                console.log('Draw control added');
+                
+                var currentPolygon = null;
+                var currentDMA = 'DMA-JFR';
+                var customerLayer = null;
+                
+                var colors = {
+                    'DMA-JFR': '#ff4444',
+                    'DMA-YKA': '#44ff44', 
+                    'DMA-K1': '#4444ff',
+                    'DMA-2019': '#ff44ff'
+                };
+                
+                var dmaNames = {
+                    'DMA-JFR': 'Jafar DMA',
+                    'DMA-YKA': 'Yeka DMA',
+                    'DMA-K1': 'K-1 DMA',
+                    'DMA-2019': '2019 DMA'
+                };
+                
+                function updateStatus(msg, isError) {
+                    var statusDiv = document.getElementById('status');
+                    statusDiv.innerHTML = msg;
+                    statusDiv.style.background = isError ? '#ffebee' : '#e8f5e9';
+                    setTimeout(function() {
+                        if (document.getElementById('status').innerHTML === msg) {
+                            document.getElementById('status').innerHTML = '✅ Ready';
+                            document.getElementById('status').style.background = '#e3f2fd';
+                        }
+                    }, 3000);
+                }
+                
+                function loadPolygons() {
+                    fetch('/api/dma-polygons')
+                        .then(res => res.json())
+                        .then(polygons => {
+                            drawnItems.clearLayers();
+                            polygons.forEach(poly => {
+                                if (poly.coordinates && poly.coordinates[0]) {
+                                    var latlngs = poly.coordinates[0].map(function(coord) {
+                                        return [coord[1], coord[0]];
+                                    });
+                                    var polygon = L.polygon(latlngs, {
+                                        color: colors[poly.dmaId] || '#888',
+                                        weight: 3,
+                                        opacity: 0.8,
+                                        fillOpacity: 0.3
+                                    }).addTo(drawnItems);
+                                    polygon.bindPopup(dmaNames[poly.dmaId]);
+                                }
+                            });
+                        })
+                        .catch(console.error);
+                }
+                
+                function showCustomers() {
+                    if (customerLayer) map.removeLayer(customerLayer);
+                    
+                    fetch('/api/customers-locations?limit=1000')
+                        .then(res => res.json())
+                        .then(data => {
+                            customerLayer = L.layerGroup().addTo(map);
+                            data.customers.forEach(function(customer) {
+                                if (customer.lat && customer.lng) {
+                                    var color = colors[customer.dma] || '#999';
+                                    L.circleMarker([customer.lat, customer.lng], {
+                                        radius: 3,
+                                        color: color,
+                                        fillColor: color,
+                                        fillOpacity: 0.6,
+                                        weight: 1
+                                    }).addTo(customerLayer)
+                                      .bindPopup('<b>' + (customer.name || 'Unknown') + '</b><br>💧 ' + (customer.consumption || 0) + ' m³');
+                                }
+                            });
+                            updateStatus('Showing ' + data.customers.length + ' customers');
+                        })
+                        .catch(function(err) {
+                            console.error(err);
+                            updateStatus('Error loading customers', true);
+                        });
+                }
+                
+                function clearCustomers() {
+                    if (customerLayer) {
+                        map.removeLayer(customerLayer);
+                        customerLayer = null;
+                        updateStatus('Customers cleared');
+                    }
+                }
+                
+                function savePolygon() {
+                    if (!currentPolygon) {
+                        updateStatus('No polygon to save!', true);
+                        return;
+                    }
+                    
+                    var latlngs = currentPolygon.getLatLngs()[0];
+                    var coordinates = latlngs.map(function(latlng) {
+                        return [latlng.lng, latlng.lat];
+                    });
+                    coordinates.push(coordinates[0]);
+                    
+                    fetch('/api/dma-polygons', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            dmaId: currentDMA,
+                            name: dmaNames[currentDMA],
+                            coordinates: [coordinates],
+                            color: colors[currentDMA]
+                        })
+                    })
+                    .then(function(res) {
+                        if (res.ok) {
+                            updateStatus('✅ ' + dmaNames[currentDMA] + ' saved!');
+                            loadPolygons();
+                        } else {
+                            updateStatus('Error saving', true);
+                        }
+                    })
+                    .catch(function() {
+                        updateStatus('Network error', true);
+                    });
+                }
+                
+                function deletePolygon() {
+                    if (!currentPolygon) {
+                        updateStatus('No polygon to delete', true);
+                        return;
+                    }
+                    
+                    fetch('/api/dma-polygons/' + currentDMA, { method: 'DELETE' })
+                        .then(function() {
+                            if (currentPolygon) drawnItems.removeLayer(currentPolygon);
+                            currentPolygon = null;
+                            updateStatus('Deleted ' + currentDMA);
+                            loadPolygons();
+                        })
+                        .catch(function() {
+                            updateStatus('Error deleting', true);
+                        });
+                }
+                
+                // Event listeners
+                map.on(L.Draw.Event.CREATED, function(e) {
+                    if (currentPolygon) drawnItems.removeLayer(currentPolygon);
+                    currentPolygon = e.layer;
+                    drawnItems.addLayer(currentPolygon);
+                    updateStatus('Polygon drawn for ' + dmaNames[currentDMA]);
+                });
+                
+                document.getElementById('drawBtn').onclick = function() {
+                    new L.Draw.Polygon(map, { shapeOptions: { color: colors[currentDMA], weight: 3 } }).enable();
+                    updateStatus('Click on map to draw ' + dmaNames[currentDMA]);
+                };
+                
+                document.getElementById('editBtn').onclick = function() {
+                    if (currentPolygon) {
+                        new L.Edit.Polygon(currentPolygon).enable();
+                        updateStatus('Drag vertices to edit');
+                    } else {
+                        updateStatus('No polygon to edit', true);
+                    }
+                };
+                
+                document.getElementById('deleteBtn').onclick = deletePolygon;
+                document.getElementById('saveBtn').onclick = savePolygon;
+                document.getElementById('showCustomersBtn').onclick = showCustomers;
+                document.getElementById('clearCustomersBtn').onclick = clearCustomers;
+                
+                document.getElementById('dmaSelect').onchange = function(e) {
+                    currentDMA = e.target.value;
+                    var found = false;
+                    drawnItems.eachLayer(function(layer) {
+                        var popup = layer.getPopup();
+                        if (popup && popup.getContent() === dmaNames[currentDMA]) {
+                            currentPolygon = layer;
+                            found = true;
+                        }
+                    });
+                    if (!found) currentPolygon = null;
+                    updateStatus('Selected ' + dmaNames[currentDMA]);
+                };
+                
+                // Initialize
+                loadPolygons();
+                updateStatus('✅ Map ready! Draw a polygon to start.');
+                
+            } catch (error) {
+                console.error('Error initializing map:', error);
+                document.getElementById('status').innerHTML = '❌ Map error: ' + error.message;
+            }
+        });
+    </script>
+</body>
+</html>

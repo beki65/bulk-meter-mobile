@@ -79,11 +79,10 @@ import NRWCalculator from '../components/NRWCalculator';
 import { useAuth } from '../context/AuthContext';
 import { useNavigate } from 'react-router-dom';
 import { API_URL } from '../config';
-// Use API_URL in all axios calls
-// Use Render backend URL
-//const API_URL = 'https://bulk-meter-mobile.onrender.com/api';
+import IntegratedCustomerTable from '../components/IntegratedCustomerTable';
+import DMAMapEditor from '../components/DMAMapEditor';
 const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884d8'];
-///const API_URL = 'http://localhost:8000/api';
+
 export default function Dashboard() {
   const { user, logout, hasPermission } = useAuth();
   const navigate = useNavigate();
@@ -104,6 +103,7 @@ export default function Dashboard() {
   // History dialog state
   const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
   const [selectedPoint, setSelectedPoint] = useState(null);
+  const [loadingHistory, setLoadingHistory] = useState(false);
   
   // System Inflow states
   const [systemInflowData, setSystemInflowData] = useState({});
@@ -122,6 +122,8 @@ export default function Dashboard() {
   const [selectedPeriod, setSelectedPeriod] = useState('');
   // Combined readings for history
   const [combinedReadings, setCombinedReadings] = useState({});
+  // Trends state
+  const [trends, setTrends] = useState([]);
 
   // User menu handlers
   const handleMenuOpen = (event) => setAnchorEl(event.currentTarget);
@@ -180,8 +182,112 @@ export default function Dashboard() {
         { id: 'contamination-reason', label: 'Reason of Contamination', icon: <InfoIcon /> },
         { id: 'contamination-progress', label: 'MLWR Progress', icon: <TimelineIcon /> }
       ]
+    },
+    {
+      id: 'integrated',
+      label: "Customer Billing",
+      icon: <PeopleIcon />,
+      color: '#9c27b0',
+      children: [
+        { id: 'billing', label: 'Billing Records', icon: <PeopleIcon /> },
+        { id: 'analysis', label: 'Consumption Analysis', icon: <TrendingUpIcon /> }
+      ]
     }
   ];
+
+  // Fetch Firebase readings for a specific point
+  const fetchFirebaseReadingsForPoint = async (dmaId, pointName) => {
+    try {
+      const token = localStorage.getItem('token');
+      const response = await axios.get(`${API_URL}/firebase/readings`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      
+      console.log('All Firebase readings:', response.data.readings);
+      console.log('Looking for:', dmaId, pointName);
+      
+      const filteredReadings = (response.data.readings || []).filter(r => {
+        const dmaMatch = r.dmaId === dmaId;
+        const pointMatch = r.pointName === pointName;
+        console.log(`Checking ${r.pointName}: dmaMatch=${dmaMatch}, pointMatch=${pointMatch}`);
+        return dmaMatch && pointMatch;
+      });
+      
+      console.log(`Filtered readings for ${dmaId} - ${pointName}:`, filteredReadings);
+      
+      const firebaseFormatted = filteredReadings.map(r => ({
+        readingDate: r.timestamp,
+        readingValue: r.meterReading,
+        source: 'firebase',
+        notes: r.notes || 'From mobile app',
+        id: r.id
+      }));
+      
+      return firebaseFormatted;
+    } catch (error) {
+      console.error('Failed to fetch Firebase readings for point:', error);
+      return [];
+    }
+  };
+
+  // Handle view history with Firebase integration
+  const handleViewHistory = async (dmaId, pointName, pointType) => {
+    console.log('handleViewHistory called with:', { dmaId, pointName, pointType });
+    
+    setSelectedPoint({ dmaId, pointName, pointType });
+    setHistoryDialogOpen(true);
+    setLoadingHistory(true);
+    
+    try {
+      let manualReadings = [];
+      try {
+        const manualResponse = await axios.get(`${API_URL}/reading-history/${dmaId}/${pointName}`, {
+          headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+        });
+        manualReadings = (manualResponse.data || []).map(r => ({
+          readingDate: r.readingDate,
+          readingValue: r.readingValue,
+          source: 'manual',
+          notes: r.notes || '-',
+          id: r._id
+        }));
+        console.log('Manual readings:', manualReadings);
+      } catch (err) {
+        console.error('Error fetching manual readings:', err);
+      }
+      
+      const firebaseReadings = await fetchFirebaseReadingsForPoint(dmaId, pointName);
+      console.log('Firebase readings:', firebaseReadings);
+      
+      const allReadings = [...manualReadings, ...firebaseReadings];
+      allReadings.sort((a, b) => new Date(b.readingDate) - new Date(a.readingDate));
+      
+      console.log('Total combined readings:', allReadings.length);
+      
+      setSelectedPoint(prev => ({ ...prev, readings: allReadings }));
+      
+    } catch (error) {
+      console.error('Failed to fetch history:', error);
+      setSelectedPoint(prev => ({ ...prev, readings: [] }));
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
+  // Load trends for analysis
+  const loadTrends = async () => {
+    try {
+      const token = localStorage.getItem('token');
+      const response = await axios.get(`${API_URL}/billing/trends`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (response.data.success) {
+        setTrends(response.data.trends);
+      }
+    } catch (error) {
+      console.error('Error loading trends:', error);
+    }
+  };
 
   // Generate months from January 2025 to December 2026
   const generateMonthsFrom2025To2026 = () => {
@@ -411,6 +517,7 @@ export default function Dashboard() {
   useEffect(() => {
     fetchData();
     fetchMobileReadings();
+    loadTrends();
   }, []);
 
   useEffect(() => {
@@ -629,7 +736,14 @@ export default function Dashboard() {
                                 {hasPermission('canAddReadings') && (
                                   <Button size="small" variant="text" onClick={() => { fetchManualReadings(zone.id, inlet.name); setShowManualInput(prev => ({ ...prev, [`${zone.id}-${inlet.name}`]: !showInput })); }}>{showInput ? 'Hide' : 'MANUAL'}</Button>
                                 )}
-                                <Button size="small" variant="outlined" sx={{ ml: 1 }} onClick={async () => { const readings = await fetchCombinedReadings(zone.id, inlet.name); setSelectedPoint({ dmaId: zone.id, pointName: inlet.name, pointType: 'inlet', readings }); setHistoryDialogOpen(true); }}>HISTORY</Button>
+                                <Button 
+                                size="small" 
+                                variant="outlined" 
+                                sx={{ ml: 1 }} 
+                                onClick={() => handleViewHistory(zone.id, inlet.name, 'inlet')}
+                                >
+                                  HISTORY
+                                  </Button>
                               </Box>
                             </Box>
                             {latestReading ? (
@@ -661,7 +775,7 @@ export default function Dashboard() {
                                 {hasPermission('canAddReadings') && (
                                   <Button size="small" variant="text" onClick={() => { fetchManualReadings(zone.id, outlet.name); setShowManualInput(prev => ({ ...prev, [`${zone.id}-${outlet.name}`]: !showInput })); }}>{showInput ? 'Hide' : 'MANUAL'}</Button>
                                 )}
-                                <Button size="small" variant="outlined" sx={{ ml: 1 }} onClick={async () => { const readings = await fetchCombinedReadings(zone.id, outlet.name); setSelectedPoint({ dmaId: zone.id, pointName: outlet.name, pointType: 'outlet', readings }); setHistoryDialogOpen(true); }}>HISTORY</Button>
+                                <Button size="small" variant="outlined" sx={{ ml: 1 }} onClick={() => handleViewHistory(zone.id, outlet.name, 'outlet')}>HISTORY</Button>
                               </Box>
                             </Box>
                             {latestReading ? (
@@ -741,19 +855,71 @@ export default function Dashboard() {
     return <CustomerHistory dmaList={dmaZones} />;
   };
 
-  const renderMapView = () => <DMAMap />;
+ // In Dashboard.js - Replace the renderMapView function
+// In Dashboard.js, update renderMapView
+const renderMapView = () => {
+  return (
+    <Paper sx={{ 
+      p: 0, 
+      height: 'calc(100vh - 180px)', 
+      overflow: 'hidden',
+      borderRadius: 2
+    }}>
+      <iframe
+        src="http://localhost:8000/dma-editor.html"
+        title="DMA Map Editor"
+        style={{
+          width: '100%',
+          height: '100%',
+          border: 'none'
+        }}
+        sandbox="allow-same-origin allow-scripts allow-popups allow-forms allow-modals"
+      />
+    </Paper>
+  );
+};
+  
   const renderLeaksContent = () => (
     <Paper sx={{ p: 3 }}>
       <Typography variant="h5" gutterBottom sx={{ color: '#d32f2f', fontWeight: 600 }}>Leaks Management</Typography>
       <Alert severity="info">Leak detection data will appear here once available</Alert>
     </Paper>
   );
+  
   const renderContaminationContent = () => (
     <Paper sx={{ p: 3 }}>
       <Typography variant="h5" gutterBottom sx={{ color: '#ed6c02', fontWeight: 600 }}>Contamination Monitoring</Typography>
       <Alert severity="info">Contamination monitoring data will appear here once available</Alert>
     </Paper>
   );
+
+  const renderIntegratedCustomers = () => {
+    return <IntegratedCustomerTable initialPeriod={selectedPeriod} />;
+  };
+
+  const renderTrendsAnalysis = () => {
+    return (
+      <Paper sx={{ p: 3 }}>
+        <Typography variant="h5" gutterBottom>Consumption Trends Analysis</Typography>
+        <Typography variant="body2" color="textSecondary" sx={{ mb: 3 }}>
+          Total records: {trends.reduce((sum, t) => sum + t.recordCount, 0).toLocaleString()}
+        </Typography>
+        <ResponsiveContainer width="100%" height={400}>
+          <LineChart data={trends}>
+            <CartesianGrid strokeDasharray="3 3" />
+            <XAxis dataKey="_id" />
+            <YAxis yAxisId="left" label={{ value: 'Consumption (m³)', angle: -90, position: 'insideLeft' }} />
+            <YAxis yAxisId="right" orientation="right" label={{ value: 'Amount (ETB)', angle: 90, position: 'insideRight' }} />
+            <RechartsTooltip />
+            <Legend />
+            <Line yAxisId="left" type="monotone" dataKey="totalConsumption" stroke="#8884d8" name="Total Consumption (m³)" />
+            <Line yAxisId="right" type="monotone" dataKey="totalAmount" stroke="#82ca9d" name="Total Amount (ETB)" />
+            <Line yAxisId="left" type="monotone" dataKey="recordCount" stroke="#ff7300" name="Record Count" />
+          </LineChart>
+        </ResponsiveContainer>
+      </Paper>
+    );
+  };
 
   const renderContent = () => {
     if (loading) return <Box display="flex" justifyContent="center" alignItems="center" minHeight="60vh"><CircularProgress /></Box>;
@@ -772,6 +938,13 @@ export default function Dashboard() {
     if (selectedParent === 'mobile') return renderMobileReadings();
     if (selectedParent === 'leaks') return renderLeaksContent();
     if (selectedParent === 'contamination') return renderContaminationContent();
+    if (selectedParent === 'integrated') {
+      switch(selectedChild) {
+        case 'billing': return renderIntegratedCustomers();
+        case 'analysis': return renderTrendsAnalysis();
+        default: return renderIntegratedCustomers();
+      }
+    }
     return null;
   };
 
@@ -824,59 +997,174 @@ export default function Dashboard() {
         {/* Main Content Area */}
         {renderContent()}
 
-        {/* History Dialog */}
+        {/* Enhanced History Dialog with Firebase integration */}
         <Dialog open={historyDialogOpen} onClose={() => setHistoryDialogOpen(false)} maxWidth="md" fullWidth>
           <DialogTitle>
             <Box display="flex" justifyContent="space-between" alignItems="center">
-              <Box display="flex" alignItems="center"><HistoryIcon sx={{ mr: 1, color: '#1976d2' }} /><Typography variant="h6">Historical Readings: {selectedPoint?.pointName}</Typography><Chip label={selectedPoint?.pointType} size="small" color={selectedPoint?.pointType === 'inlet' ? 'primary' : 'warning'} sx={{ ml: 2 }} /></Box>
-              <IconButton onClick={() => setHistoryDialogOpen(false)}><CloseIcon /></IconButton>
+              <Box display="flex" alignItems="center">
+                <HistoryIcon sx={{ mr: 1, color: '#1976d2' }} />
+                <Typography variant="h6">
+                  Historical Readings: {selectedPoint?.pointName}
+                </Typography>
+                <Chip 
+                  label={selectedPoint?.pointType} 
+                  size="small" 
+                  color={selectedPoint?.pointType === 'inlet' ? 'primary' : 'warning'}
+                  sx={{ ml: 2 }}
+                />
+              </Box>
+              <IconButton onClick={() => setHistoryDialogOpen(false)}>
+                <CloseIcon />
+              </IconButton>
             </Box>
           </DialogTitle>
           <DialogContent dividers>
-            {selectedPoint && (
+            {loadingHistory ? (
+              <Box display="flex" justifyContent="center" py={4}>
+                <CircularProgress />
+              </Box>
+            ) : selectedPoint && (
               <Box>
-                <Box display="flex" gap={2} sx={{ mb: 2 }}>
-                  <Chip label={`Total: ${selectedPoint.readings?.length || 0} readings`} color="info" />
-                  <Chip label={`Mobile: ${selectedPoint.readings?.filter(r => r.source === 'mobile').length || 0}`} color="success" variant="outlined" />
-                  <Chip label={`Manual: ${selectedPoint.readings?.filter(r => r.source === 'manual').length || 0}`} color="warning" variant="outlined" />
+                {/* Summary Stats */}
+                <Box display="flex" gap={2} sx={{ mb: 2, flexWrap: 'wrap' }}>
+                  <Chip 
+                    label={`Total: ${selectedPoint.readings?.length || 0} readings`} 
+                    color="info" 
+                  />
+                  <Chip 
+                    label={`Firebase: ${selectedPoint.readings?.filter(r => r.source === 'firebase').length || 0}`} 
+                    color="success" 
+                    variant="outlined"
+                  />
+                  <Chip 
+                    label={`Manual: ${selectedPoint.readings?.filter(r => r.source === 'manual').length || 0}`} 
+                    color="warning" 
+                    variant="outlined"
+                  />
                 </Box>
+                
+                {/* Readings Table */}
                 <TableContainer component={Paper} variant="outlined">
                   <Table size="small">
-                    <TableHead><TableRow sx={{ bgcolor: '#f5f5f5' }}><TableCell><strong>Date/Time</strong></TableCell><TableCell align="right"><strong>Reading (m³)</strong></TableCell><TableCell><strong>Source</strong></TableCell><TableCell><strong>Notes</strong></TableCell></TableRow></TableHead>
+                    <TableHead>
+                      <TableRow sx={{ bgcolor: '#f5f5f5' }}>
+                        <TableCell><strong>Date/Time</strong></TableCell>
+                        <TableCell align="right"><strong>Reading (m³)</strong></TableCell>
+                        <TableCell><strong>Source</strong></TableCell>
+                        <TableCell><strong>Notes</strong></TableCell>
+                      </TableRow>
+                    </TableHead>
                     <TableBody>
                       {selectedPoint.readings?.length === 0 ? (
-                        <TableRow><TableCell colSpan={4} align="center">No readings available</TableCell></TableRow>
+                        <TableRow>
+                          <TableCell colSpan={4} align="center">
+                            No readings available
+                          </TableCell>
+                        </TableRow>
                       ) : (
                         selectedPoint.readings?.map((reading, idx) => (
                           <TableRow key={idx} hover>
-                            <TableCell>{new Date(reading.readingDate).toLocaleString()}</TableCell>
-                            <TableCell align="right"><Typography fontWeight="bold">{reading.readingValue.toLocaleString()} m³</Typography></TableCell>
-                            <TableCell><Chip label={reading.source || 'unknown'} size="small" color={reading.source === 'mobile' ? 'success' : 'warning'} /></TableCell>
-                            <TableCell><Typography variant="caption" color="textSecondary">{reading.notes || '-'}</Typography></TableCell>
+                            <TableCell>
+                              {new Date(reading.readingDate).toLocaleString()}
+                            </TableCell>
+                            <TableCell align="right">
+                              <Typography fontWeight="bold" color={reading.source === 'firebase' ? 'success.main' : 'warning.main'}>
+                                {reading.readingValue?.toLocaleString()} m³
+                              </Typography>
+                            </TableCell>
+                            <TableCell>
+                              <Chip 
+                                label={reading.source || 'unknown'} 
+                                size="small"
+                                color={reading.source === 'firebase' ? 'success' : reading.source === 'mobile' ? 'info' : 'warning'}
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <Typography variant="caption" color="textSecondary">
+                                {reading.notes || '-'}
+                              </Typography>
+                            </TableCell>
                           </TableRow>
                         ))
                       )}
                     </TableBody>
                   </Table>
                 </TableContainer>
+                
+                {/* Chart for visualization */}
                 {selectedPoint.readings?.length > 1 && (
-                  <Box sx={{ mt: 3, height: 250 }}>
-                    <Typography variant="subtitle2" gutterBottom>Reading Trend</Typography>
-                    <ResponsiveContainer width="100%" height={200}>
-                      <LineChart data={[...selectedPoint.readings].reverse()}>
+                  <Box sx={{ mt: 3, height: 300 }}>
+                    <Typography variant="subtitle2" gutterBottom>
+                      Reading Trend
+                    </Typography>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={[...(selectedPoint.readings || [])].reverse()}>
                         <CartesianGrid strokeDasharray="3 3" />
-                        <XAxis dataKey="readingDate" tickFormatter={(date) => new Date(date).toLocaleDateString()} angle={-45} textAnchor="end" height={60} />
+                        <XAxis 
+                          dataKey="readingDate" 
+                          tickFormatter={(date) => new Date(date).toLocaleDateString()}
+                          angle={-45}
+                          textAnchor="end"
+                          height={60}
+                        />
                         <YAxis />
-                        <RechartsTooltip labelFormatter={(label) => new Date(label).toLocaleString()} formatter={(value) => [`${value.toLocaleString()} m³`, 'Reading']} />
-                        <Line type="monotone" dataKey="readingValue" stroke="#1976d2" strokeWidth={2} dot={{ r: 4 }} name="Reading" />
+                        <RechartsTooltip 
+                          labelFormatter={(label) => new Date(label).toLocaleString()}
+                          formatter={(value) => [`${value?.toLocaleString()} m³`, 'Reading']}
+                        />
+                        <Legend />
+                        <Line 
+                          type="monotone" 
+                          dataKey="readingValue" 
+                          stroke="#1976d2" 
+                          strokeWidth={2}
+                          dot={{ r: 4 }}
+                          name="Reading (m³)"
+                        />
                       </LineChart>
                     </ResponsiveContainer>
                   </Box>
                 )}
+                
+                {/* Summary Cards */}
+                {selectedPoint.readings && selectedPoint.readings.length > 0 && (
+                  <Grid container spacing={2} sx={{ mt: 2 }}>
+                    <Grid item xs={4}>
+                      <Card sx={{ bgcolor: '#e3f2fd' }}>
+                        <CardContent>
+                          <Typography variant="caption">Total Readings</Typography>
+                          <Typography variant="h6">{selectedPoint.readings.length}</Typography>
+                        </CardContent>
+                      </Card>
+                    </Grid>
+                    <Grid item xs={4}>
+                      <Card sx={{ bgcolor: '#e8f5e9' }}>
+                        <CardContent>
+                          <Typography variant="caption">Average Reading</Typography>
+                          <Typography variant="h6">
+                            {(selectedPoint.readings.reduce((sum, r) => sum + (r.readingValue || 0), 0) / selectedPoint.readings.length).toFixed(0)} m³
+                          </Typography>
+                        </CardContent>
+                      </Card>
+                    </Grid>
+                    <Grid item xs={4}>
+                      <Card sx={{ bgcolor: '#fff3e0' }}>
+                        <CardContent>
+                          <Typography variant="caption">Peak Reading</Typography>
+                          <Typography variant="h6" color="warning.main">
+                            {Math.max(...selectedPoint.readings.map(r => r.readingValue || 0)).toLocaleString()} m³
+                          </Typography>
+                        </CardContent>
+                      </Card>
+                    </Grid>
+                  </Grid>
+                )}
               </Box>
             )}
           </DialogContent>
-          <DialogActions><Button onClick={() => setHistoryDialogOpen(false)}>Close</Button></DialogActions>
+          <DialogActions>
+            <Button onClick={() => setHistoryDialogOpen(false)}>Close</Button>
+          </DialogActions>
         </Dialog>
       </Box>
     </Box>

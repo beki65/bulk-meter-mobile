@@ -1,4 +1,4 @@
-name: Build APK
+name: Build Android APK
 
 on:
   push:
@@ -10,48 +10,60 @@ jobs:
     runs-on: ubuntu-latest
     
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '18'
-          
-      - name: Install dependencies
-        run: npm install
-        env:
-          CI: false
-          
-      - name: Build React App
-        run: npm run build
-        env:
-          CI: false
-          SKIP_PREFLIGHT_CHECK: true
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          
-      - name: Install Capacitor 5
-        run: |
-          npm install @capacitor/core@5 @capacitor/cli@5 @capacitor/android@5
-          
-      - name: Setup Capacitor
-        run: |
-          npx cap init "Bulk Meter" "com.beki65.bulkmeter" --web-dir=build
-          npx cap add android
-          npx cap copy android
-          
-      - name: Build APK
-        run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug
-          
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: Bulk-Meter-App
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+    
+    - name: Verify Node version
+      run: node --version
+    
+    - name: Install dependencies with legacy peer deps
+      run: npm install --legacy-peer-deps
+    
+    - name: Build React app
+      run: CI=false DISABLE_ESLINT_PLUGIN=true npm run build
+    
+    - name: Setup Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: 'temurin'
+        java-version: '17'
+    
+    - name: Setup Android SDK
+      uses: android-actions/setup-android@v3
+    
+    - name: Install Capacitor
+      run: |
+        npm install --legacy-peer-deps @capacitor/core@5 @capacitor/cli@5 @capacitor/android@5
+        npm install --legacy-peer-deps @capacitor/camera@5 @capacitor/geolocation@5
+        npm install --legacy-peer-deps @capacitor/network@5
+    
+    - name: Initialize Capacitor
+      run: npx cap init "Bulk Meter" "com.bulkmeter.app" --web-dir=build
+    
+    - name: Add Android platform
+      run: npx cap add android
+    
+    - name: Sync Capacitor
+      run: npx cap sync
+    
+    - name: Create local.properties
+      run: |
+        cd android
+        echo sdk.dir=$ANDROID_SDK_ROOT > local.properties
+    
+    - name: Build APK
+      run: |
+        cd android
+        chmod +x gradlew
+        ./gradlew assembleDebug --no-daemon
+    
+    - name: Upload APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: app-debug
+        path: android/app/build/outputs/apk/debug/app-debug.apk

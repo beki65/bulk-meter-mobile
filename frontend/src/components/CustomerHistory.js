@@ -15,7 +15,8 @@ import {
   CheckCircle as CheckCircleIcon,
   Warning as WarningIcon,
   NavigateBefore as NavigateBeforeIcon,
-  NavigateNext as NavigateNextIcon
+  NavigateNext as NavigateNextIcon,
+  Close as CloseIcon
 } from '@mui/icons-material';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Legend } from 'recharts';
 import axios from 'axios';
@@ -27,6 +28,7 @@ export default function CustomerHistory({ dmaList = [] }) {
   const [error, setError] = useState(null);
   const [selectedDMA, setSelectedDMA] = useState('');
   const [selectedMonth, setSelectedMonth] = useState('');
+  const [selectedYear, setSelectedYear] = useState('');
   const [customers, setCustomers] = useState([]);
   const [stats, setStats] = useState(null);
   const [availableMonths, setAvailableMonths] = useState([]);
@@ -38,36 +40,49 @@ export default function CustomerHistory({ dmaList = [] }) {
     zeroConsumption: false
   });
   
-  // Pagination state
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalItems, setTotalItems] = useState(0);
+  const [rowsPerPage] = useState(50);
 
-  // Helper to get auth token
   const getAuthHeaders = () => {
     const token = localStorage.getItem('token');
-    return {
-      headers: { Authorization: `Bearer ${token}` }
-    };
+    return { headers: { Authorization: `Bearer ${token}` } };
   };
+
+  const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 
+                      'July', 'August', 'September', 'October', 'November', 'December'];
 
   useEffect(() => {
     fetchAvailableMonths();
   }, []);
 
   useEffect(() => {
-    if (selectedDMA && selectedMonth) {
+    if (selectedDMA && selectedMonth && selectedYear) {
       setPage(1);
       loadDMAData();
     }
-  }, [selectedDMA, selectedMonth, filters]);
+  }, [selectedDMA, selectedMonth, selectedYear]);
+
+  useEffect(() => {
+    if (selectedDMA && selectedMonth && selectedYear) {
+      loadDMAData();
+    }
+  }, [page, filters.minConsumption, filters.zeroConsumption]);
 
   const fetchAvailableMonths = async () => {
     try {
       const response = await axios.get(`${API_URL}/months`, getAuthHeaders());
-      setAvailableMonths(response.data);
-      if (response.data.length > 0) {
-        setSelectedMonth(response.data[0].label);
+      // Sort chronologically (oldest to newest)
+      const sortedMonths = response.data.sort((a, b) => {
+        if (a.year !== b.year) return a.year - b.year;
+        return a.month - b.month;
+      });
+      setAvailableMonths(sortedMonths);
+      if (sortedMonths.length > 0) {
+        const latestMonth = sortedMonths[sortedMonths.length - 1];
+        setSelectedMonth(latestMonth.month.toString());
+        setSelectedYear(latestMonth.year.toString());
       }
     } catch (err) {
       console.error('Failed to fetch months:', err);
@@ -75,37 +90,33 @@ export default function CustomerHistory({ dmaList = [] }) {
   };
 
   const loadDMAData = async () => {
+    if (!selectedDMA || !selectedMonth || !selectedYear) return;
+    
     setLoading(true);
+    setError(null);
+    
     try {
-      const monthMap = {
-        'January': 1, 'February': 2, 'March': 3, 'April': 4, 'May': 5, 'June': 6,
-        'July': 7, 'August': 8, 'September': 9, 'October': 10, 'November': 11, 'December': 12
-      };
-      const parts = selectedMonth.split(' ');
-      const month = monthMap[parts[0]];
-      const year = parseInt(parts[1]);
-      
+      const token = localStorage.getItem('token');
       const response = await axios.get(`${API_URL}/customers`, {
-        params: { 
-          dmaId: selectedDMA, 
-          month, 
-          year,
-          page,
-          limit: 50,
-          ...(filters.minConsumption && { minConsumption: filters.minConsumption }),
-          ...(filters.zeroConsumption && { zeroConsumption: 'true' })
+        params: {
+          dmaId: selectedDMA,
+          month: selectedMonth,
+          year: selectedYear,
+          page: page,
+          limit: rowsPerPage,
+          minConsumption: filters.minConsumption,
+          zeroConsumption: filters.zeroConsumption
         },
-        ...getAuthHeaders()
+        headers: { Authorization: `Bearer ${token}` }
       });
       
-      setCustomers(response.data.customers);
-      setStats(response.data.stats);
-      setTotalPages(response.data.pagination?.totalPages || 1);
-      setTotalItems(response.data.pagination?.totalItems || 0);
-      setError(null);
+      setCustomers(response.data.customers || []);
+      setStats(response.data.stats || null);
+      setTotalPages(response.data.stats?.totalPages || 1);
+      setTotalItems(response.data.stats?.totalCustomers || 0);
     } catch (err) {
-      setError('Failed to load DMA data: ' + err.message);
-      console.error(err);
+      console.error('Failed to load DMA data:', err);
+      setError(err.response?.data?.error || 'Failed to load DMA data');
     } finally {
       setLoading(false);
     }
@@ -116,13 +127,8 @@ export default function CustomerHistory({ dmaList = [] }) {
     setPage(1);
   };
 
-  const applyFilters = () => {
-    loadDMAData();
-  };
-
   const handlePageChange = (newPage) => {
     setPage(newPage);
-    loadDMAData();
   };
 
   const handleViewHistory = async (customer) => {
@@ -139,32 +145,59 @@ export default function CustomerHistory({ dmaList = [] }) {
   };
 
   const exportToCSV = () => {
-    let csvContent = "Customer ID,Name,Meter Number,Consumption (m³),Bill Amount (ETB),Status,Meter Key Changed\n";
-    
+    let csvContent = "Customer ID,Name,Meter Number,Consumption (m³),Bill Amount (ETB),Status\n";
     customers.forEach(c => {
-      csvContent += `${c.id},${c.name},${c.meterNumber},${c.currentConsumption || 0},${c.currentBill || 0},${c.status},${c.meterKeyChanged ? 'Yes' : 'No'}\n`;
+      csvContent += `${c.id},${c.name},${c.meterNumber},${c.currentConsumption || 0},${c.currentBill || 0},${c.status}\n`;
     });
     
     const blob = new Blob([csvContent], { type: 'text/csv' });
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `customers-${selectedDMA}-${selectedMonth}.csv`;
+    a.download = `customers-${selectedDMA}-${selectedMonth}-${selectedYear}.csv`;
     a.click();
+    window.URL.revokeObjectURL(url);
   };
 
   const getChartData = () => {
     if (!customerHistory || customerHistory.length === 0) return [];
-    return customerHistory.map(item => ({
-      month: item.period || `${item.month}/${item.year}`,
-      consumption: item.consumption || 0,
-      billAmount: item.billAmount || 0
-    }));
+    // Sort chart data chronologically
+    return [...customerHistory]
+      .sort((a, b) => {
+        if (a.year !== b.year) return a.year - b.year;
+        return a.month - b.month;
+      })
+      .map(item => ({
+        month: item.period || `${monthNames[item.month - 1]} ${item.year}`,
+        consumption: item.consumption || 0,
+        billAmount: item.billAmount || 0
+      }));
   };
 
   const totalConsumptionHistory = customerHistory.reduce((sum, h) => sum + (h.consumption || 0), 0);
   const totalBillHistory = customerHistory.reduce((sum, h) => sum + (h.billAmount || 0), 0);
   const peakConsumption = Math.max(...customerHistory.map(h => h.consumption || 0), 0);
+
+  // Get unique years from available months
+  const uniqueYears = [...new Set(availableMonths.map(m => m.year))].sort((a, b) => b - a);
+
+  // Get months for selected year in chronological order
+  const getMonthsForYear = (year) => {
+    return availableMonths
+      .filter(m => m.year === parseInt(year))
+      .sort((a, b) => a.month - b.month);
+  };
+
+  const getMonthName = (monthNum) => {
+    return monthNames[monthNum - 1];
+  };
+
+  const getDisplayMonthYear = () => {
+    if (selectedMonth && selectedYear) {
+      return `${getMonthName(parseInt(selectedMonth))} ${selectedYear}`;
+    }
+    return '';
+  };
 
   return (
     <Paper sx={{ p: 3 }}>
@@ -191,19 +224,46 @@ export default function CustomerHistory({ dmaList = [] }) {
         </Box>
       </Box>
 
-      {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>{error}</Alert>}
+      {error && (
+        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
+          {error}
+        </Alert>
+      )}
 
       <Grid container spacing={2} sx={{ mb: 3 }}>
         <Grid item xs={12} md={4}>
           <FormControl fullWidth>
             <InputLabel>Select DMA</InputLabel>
-            <Select value={selectedDMA} label="Select DMA" onChange={(e) => setSelectedDMA(e.target.value)}>
+            <Select 
+              value={selectedDMA} 
+              label="Select DMA" 
+              onChange={(e) => setSelectedDMA(e.target.value)}
+            >
               {dmaList.map((dma) => (
                 <MenuItem key={dma.id} value={dma.id}>{dma.name}</MenuItem>
               ))}
             </Select>
           </FormControl>
         </Grid>
+        
+        <Grid item xs={12} md={4}>
+          <FormControl fullWidth>
+            <InputLabel>Select Year</InputLabel>
+            <Select
+              value={selectedYear}
+              label="Select Year"
+              onChange={(e) => setSelectedYear(e.target.value)}
+              disabled={availableMonths.length === 0}
+            >
+              {uniqueYears.map((year) => (
+                <MenuItem key={year} value={year}>
+                  {year}
+                </MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+        </Grid>
+        
         <Grid item xs={12} md={4}>
           <FormControl fullWidth>
             <InputLabel>Select Month</InputLabel>
@@ -211,11 +271,11 @@ export default function CustomerHistory({ dmaList = [] }) {
               value={selectedMonth}
               label="Select Month"
               onChange={(e) => setSelectedMonth(e.target.value)}
-              disabled={availableMonths.length === 0}
+              disabled={!selectedYear || availableMonths.length === 0}
             >
-              {availableMonths.map((month) => (
-                <MenuItem key={month.label} value={month.label}>
-                  {month.label} ({month.count?.toLocaleString() || 0} records)
+              {getMonthsForYear(selectedYear).map((month) => (
+                <MenuItem key={month.month} value={month.month}>
+                  {getMonthName(month.month)}
                 </MenuItem>
               ))}
             </Select>
@@ -245,12 +305,12 @@ export default function CustomerHistory({ dmaList = [] }) {
                 onChange={(e) => handleFilterChange('zeroConsumption', e.target.value)}
               >
                 <MenuItem value={false}>All</MenuItem>
-                <MenuItem value={true}>Show Zero Consumption</MenuItem>
+                <MenuItem value={true}>Show Zero Consumption Only</MenuItem>
               </Select>
             </FormControl>
           </Grid>
           <Grid item xs={12} md={4}>
-            <Button fullWidth variant="contained" onClick={applyFilters} sx={{ height: '56px' }}>
+            <Button fullWidth variant="contained" onClick={loadDMAData} sx={{ height: '56px' }}>
               Apply Filters
             </Button>
           </Grid>
@@ -311,16 +371,23 @@ export default function CustomerHistory({ dmaList = [] }) {
               <TableCell><strong>Meter Number</strong></TableCell>
               <TableCell align="right"><strong>Consumption (m³)</strong></TableCell>
               <TableCell align="right"><strong>Bill Amount (ETB)</strong></TableCell>
-              <TableCell align="center"><strong>Meter Key</strong></TableCell>
               <TableCell align="center"><strong>Status</strong></TableCell>
               <TableCell align="center"><strong>Action</strong></TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
             {loading ? (
-              <TableRow><TableCell colSpan={8} align="center"><CircularProgress /></TableCell></TableRow>
+              <TableRow>
+                <TableCell colSpan={7} align="center">
+                  <CircularProgress />
+                </TableCell>
+              </TableRow>
             ) : customers.length === 0 ? (
-              <TableRow><TableCell colSpan={8} align="center">No customers found</TableCell></TableRow>
+              <TableRow>
+                <TableCell colSpan={7} align="center">
+                  No customers found for {getDisplayMonthYear()}
+                </TableCell>
+              </TableRow>
             ) : (
               customers.map((customer) => (
                 <TableRow key={customer.id} hover>
@@ -341,16 +408,11 @@ export default function CustomerHistory({ dmaList = [] }) {
                     </Typography>
                   </TableCell>
                   <TableCell align="center">
-                    <Tooltip title={customer.meterKeyChanged ? 'Meter Key Changed' : 'Meter Key Unchanged'}>
-                      {customer.meterKeyChanged ? (
-                        <WarningIcon color="warning" />
-                      ) : (
-                        <CheckCircleIcon color="success" />
-                      )}
-                    </Tooltip>
-                  </TableCell>
-                  <TableCell align="center">
-                    <Chip label={customer.status} size="small" color="success" />
+                    <Chip 
+                      label={customer.status || 'Active'} 
+                      size="small" 
+                      color={customer.status === 'Inactive' ? 'error' : 'success'} 
+                    />
                   </TableCell>
                   <TableCell align="center">
                     <Tooltip title="View Consumption History">
@@ -397,9 +459,11 @@ export default function CustomerHistory({ dmaList = [] }) {
           <Box display="flex" justifyContent="space-between" alignItems="center">
             <Typography variant="h6">
               <ReceiptIcon sx={{ mr: 1, verticalAlign: 'middle' }} />
-              Consumption & Bill History: {selectedCustomer?.name}
+              Consumption History: {selectedCustomer?.name}
             </Typography>
-            <IconButton onClick={() => setChartDialogOpen(false)}><RefreshIcon /></IconButton>
+            <IconButton onClick={() => setChartDialogOpen(false)}>
+              <CloseIcon />
+            </IconButton>
           </Box>
         </DialogTitle>
         <DialogContent>
@@ -407,21 +471,13 @@ export default function CustomerHistory({ dmaList = [] }) {
             <>
               <Typography variant="body2" color="textSecondary" gutterBottom>
                 Meter Number: {selectedCustomer?.meterNumber}
-                {selectedCustomer?.meterKeyChanged && (
-                  <Chip 
-                    label="Meter Changed" 
-                    size="small" 
-                    color="warning" 
-                    sx={{ ml: 1 }}
-                  />
-                )}
               </Typography>
               
               <Box sx={{ mt: 2, height: 350 }}>
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={getChartData()}>
                     <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="month" angle={-45} textAnchor="end" height={60} />
+                    <XAxis dataKey="month" angle={-45} textAnchor="end" height={80} />
                     <YAxis yAxisId="left" />
                     <YAxis yAxisId="right" orientation="right" />
                     <RechartsTooltip />
@@ -437,7 +493,7 @@ export default function CustomerHistory({ dmaList = [] }) {
                   <Card sx={{ bgcolor: '#e3f2fd' }}>
                     <CardContent>
                       <Typography variant="caption">Total Consumption</Typography>
-                      <Typography variant="h6">{totalConsumptionHistory} m³</Typography>
+                      <Typography variant="h6">{totalConsumptionHistory.toLocaleString()} m³</Typography>
                     </CardContent>
                   </Card>
                 </Grid>
@@ -453,7 +509,7 @@ export default function CustomerHistory({ dmaList = [] }) {
                   <Card sx={{ bgcolor: '#e8f5e8' }}>
                     <CardContent>
                       <Typography variant="caption">Peak Consumption</Typography>
-                      <Typography variant="h6">{peakConsumption} m³</Typography>
+                      <Typography variant="h6">{peakConsumption.toLocaleString()} m³</Typography>
                     </CardContent>
                   </Card>
                 </Grid>
