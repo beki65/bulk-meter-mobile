@@ -42,8 +42,9 @@ const getLocalIP = () => {
 };
 
 // ============= DATABASE CONNECTIONS =============
-const mainDB = mongoose.createConnection('mongodb://localhost:27017/water-utility');
-const cleanDB = mongoose.createConnection('mongodb://localhost:27017/water_utility_clean');
+const MONGO_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017';
+const mainDB = mongoose.createConnection(MONGO_URI, { dbName: 'water-utility' });
+const cleanDB = mongoose.createConnection(MONGO_URI, { dbName: 'water_utility_clean' });
 
 let User, Customer, Bill, Reading, ReadingHistory, DMAPolygon;
 
