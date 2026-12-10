@@ -1,416 +1,300 @@
-// server.js - DMA boundaries are drawn and stored in database
+// server.js – Firestore-only backend (no MongoDB)
 const express = require('express');
 const cors = require('cors');
-const dotenv = require('dotenv');
-const mongoose = require('mongoose');
-const turf = require('@turf/turf');
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
-const os = require('os');
-
-dotenv.config();
+const admin = require('firebase-admin');
 
 const app = express();
 const PORT = process.env.PORT || 8000;
-const JWT_SECRET = process.env.JWT_SECRET || 'water-utility-secret-key-2026';
+
+// ============= FIREBASE ADMIN =============
+const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_KEY);
+admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+const db = admin.firestore();
 
 // ============= MIDDLEWARE =============
-app.use(cors({
-    origin: ['http://localhost:3000', 'http://localhost:3001', 'http://localhost:8000', 'http://localhost', 'https://localhost', 'capacitor://localhost'],
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'Accept']
-}));
+app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
-app.use(express.static('public'));
-// In server.js, make sure this line exists
 app.use(express.static('public'));
 app.use((req, res, next) => {
   console.log(`📡 ${new Date().toISOString()} - ${req.method} ${req.url}`);
   next();
 });
 
-const getLocalIP = () => {
-  const interfaces = os.networkInterfaces();
-  for (const name of Object.keys(interfaces)) {
-    for (const iface of interfaces[name]) {
-      if (iface.family === 'IPv4' && !iface.internal) return iface.address;
-    }
-  }
-  return 'localhost';
-};
+// ============= DMA POLYGON CACHE =============
+let dmaPolygons = {}; // { dmaId: outerRing }
 
-// ============= DATABASE CONNECTIONS =============
-const MONGO_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017';
-const mainDB = mongoose.createConnection(MONGO_URI, { dbName: 'water-utility' });
-const cleanDB = mongoose.createConnection(MONGO_URI, { dbName: 'water_utility_clean' });
-
-let User, Customer, Bill, Reading, ReadingHistory, DMAPolygon;
-
-// Polygon Schema for DMA boundaries
-const PolygonSchema = new mongoose.Schema({
-  dmaId: { type: String, required: true, unique: true },
-  name: { type: String, required: true },
-  coordinates: { type: Array, required: true },
-  color: { type: String, default: '#ff4444' },
-  isActive: { type: Boolean, default: true },
-  createdAt: { type: Date, default: Date.now },
-  updatedAt: { type: Date, default: Date.now }
-});
-
-// Main DB Models
-mainDB.once('open', () => {
-  console.log('✅ Connected to Main Database');
-  
-  const UserSchema = new mongoose.Schema({
-    username: { type: String, required: true, unique: true },
-    name: { type: String, required: true },
-    email: { type: String, required: true },
-    role: { type: String, required: true },
-    password: { type: String, required: true },
-    dmaAccess: [{ type: String }],
-    isActive: { type: Boolean, default: true },
-    isFirstLogin: { type: Boolean, default: true },
-    lastLogin: { type: Date }
-  });
-  
-  const ReadingSchema = new mongoose.Schema({
-    dmaId: String, pointName: String, meterReading: Number, timestamp: Date,
-    pointType: String, source: String, userId: String, userName: String
-  }, { timestamps: true });
-  
-  const ReadingHistorySchema = new mongoose.Schema({
-    dmaId: String, pointName: String, pointType: String,
-    readingDate: Date, readingValue: Number, source: String, notes: String
-  });
-  
-  const CustomerSchema = new mongoose.Schema({
-    custKey: String, name: String, meterKey: String,
-    latitude: Number, longitude: Number,
-    billingHistory: [{ period: String, consumption: Number, billAmount: Number, month: Number, year: Number }]
-  });
-  
-  User = mainDB.model('User', UserSchema);
-  Reading = mainDB.model('Reading', ReadingSchema);
-  ReadingHistory = mainDB.model('ReadingHistory', ReadingHistorySchema);
-  Customer = mainDB.model('Customer', CustomerSchema);
-  DMAPolygon = mainDB.model('DMAPolygon', PolygonSchema);
-});
-
-// Clean DB Models
-cleanDB.once('open', () => {
-  console.log('✅ Connected to Cleaned Database');
-  const BillSchema = new mongoose.Schema({}, { strict: false });
-  Bill = cleanDB.model('Bill', BillSchema, 'bills');
-});
-
-const waitForConnections = () => new Promise((resolve) => {
-  const interval = setInterval(() => {
-    if (User && Bill && DMAPolygon) { clearInterval(interval); resolve(); }
-  }, 100);
-});
-
-// ============= DMA POLYGON MANAGEMENT =============
-// Cache for active DMA polygons
-let dmaPolygonsCache = {};
-
-// Load all DMA polygons from database
-async function loadDMAPolygons() {
+async function loadPolygons() {
   try {
-    const polygons = await DMAPolygon.find({ isActive: true });
-    dmaPolygonsCache = {};
-    polygons.forEach(poly => {
-      try {
-        const polygonCoords = poly.coordinates;
-        dmaPolygonsCache[poly.dmaId] = turf.polygon(polygonCoords);
-      } catch (e) {
-        console.error(`Error loading polygon for ${poly.dmaId}:`, e);
+    const snap = await db.collection('dmaPolygons').where('isActive', '==', true).get();
+    dmaPolygons = {};
+    snap.forEach(doc => {
+      const p = doc.data();
+      if (p.coordinates && p.coordinates[0]) {
+        dmaPolygons[p.dmaId] = p.coordinates[0]; // outer ring only
       }
     });
-    console.log(`✅ Loaded ${Object.keys(dmaPolygonsCache).length} DMA polygons from database`);
-    return dmaPolygonsCache;
-  } catch (error) {
-    console.error('Error loading DMA polygons:', error);
-    return {};
+    console.log(`Loaded ${Object.keys(dmaPolygons).length} DMA polygons`);
+  } catch (e) {
+    console.error('Error loading polygons:', e.message);
   }
 }
+loadPolygons();
+setInterval(loadPolygons, 5 * 60 * 1000); // refresh every 5 minutes
 
-// Determine DMA based on coordinates using database polygons
-function determineDMA(latitude, longitude) {
-  if (!latitude || !longitude) return 'UNKNOWN';
-  const point = turf.point([longitude, latitude]);
-  
-  for (const [dmaId, polygon] of Object.entries(dmaPolygonsCache)) {
-    if (polygon && turf.booleanPointInPolygon(point, polygon)) {
-      return dmaId;
+function pointInRing(lng, lat, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    if (((yi > lat) !== (yj > lat)) &&
+        (lng < (xj - xi) * (lat - yi) / (yj - yi) + xi)) {
+      inside = !inside;
     }
+  }
+  return inside;
+}
+
+function determineDMA(lat, lng) {
+  if (lat == null || lng == null) return 'UNKNOWN';
+  for (const [dmaId, ring] of Object.entries(dmaPolygons)) {
+    if (pointInRing(lng, lat, ring)) return dmaId;
   }
   return 'UNKNOWN';
 }
 
 // ============= AUTH MIDDLEWARE =============
-const authenticateToken = (req, res, next) => {
-  const token = req.headers['authorization']?.split(' ')[1];
-  if (!token) return res.status(401).json({ error: 'Access token required' });
-  jwt.verify(token, JWT_SECRET, (err, user) => {
-    if (err) return res.status(403).json({ error: 'Invalid token' });
-    req.user = user;
+async function authenticateToken(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'Token required' });
+
+  try {
+    req.user = await admin.auth().verifyIdToken(token);
     next();
-  });
-};
-
-// ============= AUTH ENDPOINTS =============
-app.post('/api/auth/login', async (req, res) => {
-  try {
-    await waitForConnections();
-    const { username, password } = req.body;
-    const user = await User.findOne({ username: username.toLowerCase() });
-    if (!user) return res.status(401).json({ error: 'Invalid credentials' });
-    
-    let isValid = (password === 'AAWSA');
-    if (!isValid) isValid = await bcrypt.compare(password, user.password);
-    if (!isValid) return res.status(401).json({ error: 'Invalid credentials' });
-    
-    if (password === 'AAWSA' && user.isFirstLogin) {
-      return res.json({ requirePasswordChange: true, userId: user._id });
-    }
-    
-    user.lastLogin = new Date();
-    await user.save();
-    
-    const token = jwt.sign(
-      { userId: user._id, username: user.username, role: user.role, fullName: user.name },
-      JWT_SECRET,
-      { expiresIn: '24h' }
-    );
-    
-    res.json({ success: true, token, user: { id: user._id, username: user.username, fullName: user.name, role: user.role } });
-  } catch (error) {
-    res.status(500).json({ error: 'Login failed' });
+  } catch (err) {
+    res.status(403).json({ error: 'Invalid token' });
   }
+}
+
+// ============= HEALTH =============
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'OK', message: 'Server running', time: new Date().toISOString() });
 });
 
-app.post('/api/auth/change-password', async (req, res) => {
-  try {
-    const { userId, newPassword } = req.body;
-    const user = await User.findById(userId);
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
-    user.password = hashedPassword;
-    user.isFirstLogin = false;
-    await user.save();
-    res.json({ success: true });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to change password' });
-  }
-});
-
+// ============= AUTH ME =============
 app.get('/api/auth/me', authenticateToken, async (req, res) => {
   try {
-    const user = await User.findById(req.user.userId).select('-password');
-    res.json({ id: user._id, username: user.username, fullName: user.name, role: user.role });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to get user info' });
+    const userDoc = await db.collection('users').doc(req.user.uid).get();
+    const userData = userDoc.exists ? userDoc.data() : {};
+
+    res.json({
+      id: req.user.uid,
+      username: req.user.email,
+      fullName: userData.name || req.user.name || 'User',
+      role: userData.role || 'engineer',
+      dmaAccess: userData.dmaAccess || []
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 
-app.post('/api/auth/logout', authenticateToken, async (req, res) => {
-  res.json({ success: true });
-});
-
-// ============= DMA POLYGON CRUD ENDPOINTS =============
-
-// Get all DMA polygons
+// ============= DMA POLYGONS =============
 app.get('/api/dma-polygons', async (req, res) => {
   try {
-    const polygons = await DMAPolygon.find({});
+    const snap = await db.collection('dmaPolygons').get();
+    const polygons = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     res.json(polygons);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 
-// Save or update DMA polygon
-app.post('/api/dma-polygons', async (req, res) => {
-  try {
-    const { dmaId, name, coordinates, color } = req.body;
-    
-    const result = await DMAPolygon.findOneAndUpdate(
-      { dmaId },
-      { $set: { name, coordinates, color, isActive: true, updatedAt: new Date() } },
-      { upsert: true, new: true }
-    );
-    
-    // Reload cache
-    await loadDMAPolygons();
-    
-    res.json({ success: true, polygon: result });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Delete DMA polygon
-app.delete('/api/dma-polygons/:dmaId', authenticateToken, async (req, res) => {
-  try {
-    await DMAPolygon.findOneAndDelete({ dmaId: req.params.dmaId });
-    await loadDMAPolygons();
-    res.json({ success: true });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// ============= CUSTOMERS ENDPOINT =============
+// ============= CUSTOMERS =============
 app.get('/api/customers', authenticateToken, async (req, res) => {
   try {
     const { dmaId, month, year, page = 1, limit = 50 } = req.query;
     const period = `${String(parseInt(month)).padStart(2, '0')}-${year}`;
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-    
-    let records = await Bill.find({ file_period: period }).lean();
-    
-    if (dmaId && dmaId !== 'all' && dmaId !== 'UNKNOWN') {
-      records = records.filter(r => determineDMA(r.y, r.x) === dmaId);
-    }
-    
-    const paginated = records.slice(skip, skip + parseInt(limit));
-    const customers = paginated.map(r => ({
+
+    const snap = await db.collection('bills').where('file_period', '==', period).get();
+    const records = [];
+    snap.forEach(doc => {
+      const r = doc.data();
+      const dma = determineDMA(r.y, r.x);
+      if (dmaId && dmaId !== 'all' && dma !== dmaId) return;
+      records.push({ ...r, dma });
+    });
+
+    const start = (parseInt(page) - 1) * parseInt(limit);
+    const customers = records.slice(start, start + parseInt(limit)).map(r => ({
       id: r.CUST_KEY, name: r.NAME, meterNumber: r.METER_KEY,
-      currentConsumption: r.TOT_CONS || 0, currentBill: r.TOT_AMNT || 0,
+      currentConsumption: r.TOT_CONS || 0,
+      currentBill: r.TOT_AMNT || 0,
       status: 'Active', address: r.ADDRESS || 'N/A'
     }));
-    
+
     res.json({
       customers,
       stats: {
         totalCustomers: records.length,
-        totalConsumption: records.reduce((sum, r) => sum + (r.TOT_CONS || 0), 0),
+        totalConsumption: records.reduce((s, r) => s + (r.TOT_CONS || 0), 0),
         totalPages: Math.ceil(records.length / parseInt(limit)),
         currentPage: parseInt(page)
       }
     });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ============= MONTHS ENDPOINT =============
+// ============= MONTHS =============
 app.get('/api/months', async (req, res) => {
   try {
-    const months = await Bill.aggregate([
-      { $group: { _id: '$file_period', count: { $sum: 1 } } },
-      { $project: { year: { $toInt: { $substr: ['$_id', 3, 4] } }, month: { $toInt: { $substr: ['$_id', 0, 2] } }, count: 1 } },
-      { $sort: { year: 1, month: 1 } }
-    ]);
-    
-    const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-    const formatted = months.map(m => ({ month: m.month, year: m.year, label: `${monthNames[m.month - 1]} ${m.year}`, count: m.count }));
+    const snap = await db.collection('bills').select('file_period').get();
+    const counts = {};
+
+    snap.forEach(doc => {
+      const p = doc.get('file_period');
+      if (p) counts[p] = (counts[p] || 0) + 1;
+    });
+
+    const monthNames = ['January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December'];
+
+    const formatted = Object.entries(counts).map(([p, count]) => {
+      const [mm, yyyy] = p.split('-');
+      return {
+        month: parseInt(mm),
+        year: parseInt(yyyy),
+        label: `${monthNames[parseInt(mm) - 1]} ${yyyy}`,
+        count
+      };
+    }).sort((a, b) => a.year - b.year || a.month - b.month);
+
     res.json(formatted);
-  } catch (error) {
+  } catch (e) {
     res.json([]);
   }
 });
 
-// ============= BILLING ENDPOINTS =============
+// ============= BILLING TRENDS =============
 app.get('/api/billing/trends', authenticateToken, async (req, res) => {
   try {
-    const trends = await Bill.aggregate([
-      { $group: { _id: '$file_period', totalConsumption: { $sum: '$TOT_CONS' }, totalAmount: { $sum: '$TOT_AMNT' }, recordCount: { $sum: 1 } } },
-      { $sort: { _id: 1 } }
-    ]);
-    res.json({ success: true, trends });
-  } catch (error) {
+    const snap = await db.collection('bills').select('file_period', 'TOT_CONS', 'TOT_AMNT').get();
+    const trends = {};
+
+    snap.forEach(doc => {
+      const d = doc.data();
+      const p = d.file_period;
+      if (!p) return;
+      if (!trends[p]) trends[p] = { _id: p, totalConsumption: 0, totalAmount: 0, recordCount: 0 };
+      trends[p].totalConsumption += d.TOT_CONS || 0;
+      trends[p].totalAmount += d.TOT_AMNT || 0;
+      trends[p].recordCount += 1;
+    });
+
+    const sorted = Object.values(trends).sort((a, b) => a._id.localeCompare(b._id));
+    res.json({ success: true, trends: sorted });
+  } catch (e) {
     res.json({ success: true, trends: [] });
   }
 });
 
+// ============= BILLING PERIODS =============
 app.get('/api/billing/periods', authenticateToken, async (req, res) => {
   try {
-    const periods = await Bill.distinct('file_period');
-    const periodStats = [];
-    for (const period of periods.sort().reverse()) {
-      const stats = await Bill.aggregate([
-        { $match: { file_period: period } },
-        { $group: { _id: null, count: { $sum: 1 }, totalConsumption: { $sum: '$TOT_CONS' } } }
-      ]);
-      periodStats.push({ period, count: stats[0]?.count || 0, totalConsumption: stats[0]?.totalConsumption || 0 });
-    }
-    res.json({ success: true, periods: periodStats });
-  } catch (error) {
+    const snap = await db.collection('bills').select('file_period', 'TOT_CONS').get();
+    const stats = {};
+
+    snap.forEach(doc => {
+      const d = doc.data();
+      const p = d.file_period;
+      if (!p) return;
+      if (!stats[p]) stats[p] = { period: p, count: 0, totalConsumption: 0 };
+      stats[p].count += 1;
+      stats[p].totalConsumption += d.TOT_CONS || 0;
+    });
+
+    const periods = Object.values(stats).sort((a, b) => b.period.localeCompare(a.period));
+    res.json({ success: true, periods });
+  } catch (e) {
     res.json({ success: true, periods: [] });
   }
 });
 
+// ============= BILLING PERIOD DETAIL =============
 app.get('/api/billing/period/:period', authenticateToken, async (req, res) => {
   try {
     const { period } = req.params;
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 50;
     const skip = (page - 1) * limit;
-    
-    const records = await Bill.find({ file_period: period })
-      .select('NAME CUST_KEY CONTRACT_NUMBER ADDRESS TOT_CONS TOT_AMNT METER_KEY')
-      .skip(skip)
-      .limit(limit)
-      .lean();
-    
-    const total = await Bill.countDocuments({ file_period: period });
-    res.json({ success: true, period, total, page, limit, pages: Math.ceil(total / limit), records });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
+
+    const snap = await db.collection('bills').where('file_period', '==', period).get();
+    const allRecords = snap.docs.map(d => d.data());
+    const paginated = allRecords.slice(skip, skip + limit);
+
+    res.json({
+      success: true, period, total: allRecords.length, page, limit,
+      pages: Math.ceil(allRecords.length / limit),
+      records: paginated
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 
 // ============= DASHBOARD SUMMARY =============
 app.get('/api/dashboard/summary', authenticateToken, async (req, res) => {
   try {
-    const totalRecords = await Bill.countDocuments();
-    const periods = await Bill.distinct('file_period');
-    const uniqueCustomers = await Bill.distinct('CUST_KEY');
-    const latestPeriod = periods.sort().reverse()[0];
-    const latestStats = await Bill.aggregate([
-      { $match: { file_period: latestPeriod } },
-      { $group: { _id: null, totalConsumption: { $sum: '$TOT_CONS' }, customerCount: { $sum: 1 } } }
-    ]);
-    
+    const snap = await db.collection('bills').select('file_period', 'CUST_KEY', 'TOT_CONS').get();
+    const periods = new Set();
+    const customers = new Set();
+    let totalConsumption = 0;
+
+    snap.forEach(doc => {
+      const d = doc.data();
+      if (d.file_period) periods.add(d.file_period);
+      if (d.CUST_KEY) customers.add(d.CUST_KEY);
+      totalConsumption += d.TOT_CONS || 0;
+    });
+
+    const latestPeriod = [...periods].sort().reverse()[0] || null;
+
     res.json({
       success: true,
-      totalRecords,
-      totalPeriods: periods.length,
-      uniqueCustomers: uniqueCustomers.length,
+      totalRecords: snap.size,
+      totalPeriods: periods.size,
+      uniqueCustomers: customers.size,
       latestPeriod,
-      latestConsumption: latestStats[0]?.totalConsumption || 0,
-      latestCustomers: latestStats[0]?.customerCount || 0
+      latestConsumption: totalConsumption,
+      latestCustomers: customers.size
     });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 
 // ============= CUSTOMER LOCATIONS =============
 app.get('/api/customers-locations', async (req, res) => {
   try {
-    const { limit = 2000 } = req.query;
-    const customers = await Bill.find({ x: { $ne: null }, y: { $ne: null } })
-      .limit(parseInt(limit))
-      .lean();
-    
-    const locations = customers.map(c => ({
-      id: c.CUST_KEY,
-      name: c.NAME,
-      lat: c.x,
-      lng: c.y,
-      consumption: c.TOT_CONS,
-      period: c.file_period,
-      dma: determineDMA(c.y, c.x)
-    }));
-    
+    const limit = parseInt(req.query.limit) || 2000;
+    const snap = await db.collection('bills').limit(limit).get();
+
+    const locations = [];
+    snap.forEach(doc => {
+      const c = doc.data();
+      if (c.x && c.y) {
+        locations.push({
+          id: c.CUST_KEY, name: c.NAME, lat: c.x, lng: c.y,
+          consumption: c.TOT_CONS, period: c.file_period,
+          dma: determineDMA(c.y, c.x)
+        });
+      }
+    });
+
     res.json({ customers: locations });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 
@@ -419,16 +303,21 @@ app.post('/api/nrw/calculate', authenticateToken, async (req, res) => {
   try {
     const { periodId } = req.body;
     const [year, monthName] = periodId.split('-');
-    const monthMap = { january: 1, february: 2, march: 3, april: 4, may: 5, june: 6, july: 7, august: 8, september: 9, october: 10, november: 11, december: 12 };
-    const monthNum = monthMap[monthName.toLowerCase()];
-    const period = `${String(monthNum).padStart(2, '0')}-${year}`;
-    
-    const records = await Bill.find({ file_period: period }).lean();
-    const totalBilled = records.reduce((sum, r) => sum + (r.TOT_CONS || 0), 0);
+    const monthMap = {
+      january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
+      july: 7, august: 8, september: 9, october: 10, november: 11, december: 12
+    };
+    const monthNum = monthMap[monthName?.toLowerCase()];
+    const period = monthNum ? `${String(monthNum).padStart(2, '0')}-${year}` : periodId;
+
+    const snap = await db.collection('bills').where('file_period', '==', period).get();
+    let totalBilled = 0;
+    snap.forEach(doc => totalBilled += doc.data().TOT_CONS || 0);
+
     const systemInput = totalBilled * 1.25;
     const nrwVolume = systemInput - totalBilled;
     const nrwPercentage = systemInput > 0 ? (nrwVolume / systemInput * 100) : 0;
-    
+
     res.json({
       period: { id: periodId, name: `${monthName} ${year}` },
       nrwPercentage: nrwPercentage.toFixed(1),
@@ -441,103 +330,102 @@ app.post('/api/nrw/calculate', authenticateToken, async (req, res) => {
       financial: { totalLossValue: nrwVolume * 15 },
       total: {
         systemInput, billedConsumption: totalBilled, nrwVolume,
-        nrwPercentage: nrwPercentage.toFixed(1),
-        totalCustomers: records.length
+        nrwPercentage: nrwPercentage.toFixed(1), totalCustomers: snap.size
       }
     });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 
-// ============= OTHER ENDPOINTS =============
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'OK', message: 'Server running', time: new Date().toISOString() });
-});
-
+// ============= DMA HISTORY =============
 app.get('/api/dma/history', authenticateToken, async (req, res) => {
-  const zones = await DMAPolygon.find({});
-  res.json({ zones, history: [] });
+  try {
+    const snap = await db.collection('dmaPolygons').get();
+    const zones = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    res.json({ zones, history: [] });
+  } catch (e) {
+    res.json({ zones: [], history: [] });
+  }
 });
 
+// ============= READING HISTORY =============
 app.get('/api/reading-history/:dmaId/:pointName', authenticateToken, async (req, res) => {
   try {
-    const readings = await ReadingHistory.find({ dmaId: req.params.dmaId, pointName: req.params.pointName }).sort({ readingDate: -1 }).limit(50);
+    const snap = await db.collection('readings')
+      .where('dmaId', '==', req.params.dmaId)
+      .where('pointName', '==', req.params.pointName)
+      .orderBy('timestamp', 'desc')
+      .limit(50)
+      .get();
+
+    const readings = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     res.json(readings);
-  } catch (error) {
+  } catch (e) {
     res.json([]);
   }
 });
 
+// ============= MANUAL READING HISTORY =============
 app.post('/api/reading-history', authenticateToken, async (req, res) => {
   try {
-    const reading = new ReadingHistory({ ...req.body, source: 'manual' });
-    await reading.save();
-    res.status(201).json(reading);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
+    const docRef = await db.collection('readings').add({
+      ...req.body,
+      source: 'manual',
+      createdAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+    res.status(201).json({ id: docRef.id, ...req.body });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 
-app.get('/api/mongo-readings', authenticateToken, async (req, res) => {
+// ============= FIREESTORE READINGS (replaces mongo-readings) =============
+app.get('/api/readings', authenticateToken, async (req, res) => {
   try {
-    const readings = await Reading.find().sort({ timestamp: -1 }).limit(100);
+    const snap = await db.collection('readings').orderBy('timestamp', 'desc').limit(100).get();
+    const readings = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     res.json({ success: true, readings });
-  } catch (error) {
+  } catch (e) {
     res.json({ success: true, readings: [] });
   }
 });
 
-app.post('/api/bulk-readings', async (req, res) => {
-  try {
-    const reading = new Reading({ ...req.body, source: 'mobile' });
-    await reading.save();
-    res.status(201).json({ success: true, reading });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
+// ============= ANALYTICS OVERVIEW =============
 app.get('/api/analytics/overview', authenticateToken, async (req, res) => {
   try {
-    const totalRecords = await Bill.countDocuments();
-    const uniqueCustomers = await Bill.distinct('CUST_KEY');
-    res.json({ totalCustomers: uniqueCustomers.length, activeMeters: uniqueCustomers.length, monthlyConsumption: 0, nrwAverage: 0 });
-  } catch (error) {
+    const snap = await db.collection('bills').select('CUST_KEY').get();
+    const customers = new Set();
+    snap.forEach(doc => customers.add(doc.get('CUST_KEY')));
+    res.json({
+      totalCustomers: customers.size,
+      activeMeters: customers.size,
+      monthlyConsumption: 0,
+      nrwAverage: 0
+    });
+  } catch (e) {
     res.json({ totalCustomers: 0, activeMeters: 0, monthlyConsumption: 0, nrwAverage: 0 });
   }
 });
 
-app.get('/api/water-balance-summary', authenticateToken, async (req, res) => {
+// ============= PLACEHOLDER ENDPOINTS =============
+app.get('/api/water-balance-summary', authenticateToken, (req, res) => {
   res.json({ dmas: [] });
 });
 
 app.get('/api/available-periods', authenticateToken, async (req, res) => {
-  res.json({ periods: [] });
+  try {
+    const snap = await db.collection('bills').select('file_period').get();
+    const periods = new Set();
+    snap.forEach(doc => { const p = doc.get('file_period'); if (p) periods.add(p); });
+    res.json({ periods: [...periods].sort() });
+  } catch (e) {
+    res.json({ periods: [] });
+  }
 });
 
-// ============= INITIALIZE =============
-const initializeDefaultUsers = async () => {
-  await waitForConnections();
-  if (await User.countDocuments() > 0) return;
-  
-  const users = [
-    { username: 'admin', name: 'System Administrator', role: 'admin', password: await bcrypt.hash('AAWSA', 10) },
-    { username: 'engineer1', name: 'Water Engineer', role: 'engineer', password: await bcrypt.hash('AAWSA', 10) }
-  ];
-  for (const user of users) {
-    await User.create({ ...user, email: `${user.username}@water.com`, isFirstLogin: true, dmaAccess: ['DMA-JFR', 'DMA-YKA', 'DMA-K1', 'DMA-2019'] });
-  }
-  console.log('✅ Default users created');
-  
-  // Load DMA polygons from database
-  await loadDMAPolygons();
-};
-
-// ============= START SERVER =============
-app.listen(PORT, '0.0.0.0', async () => {
+// ============= START =============
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`\n✅ Server running on port ${PORT}`);
   console.log(`📍 http://localhost:${PORT}/api/health`);
-  console.log(`🗺️ DMA Editor: http://localhost:${PORT}/dma-editor.html`);
-  setTimeout(initializeDefaultUsers, 3000);
 });
