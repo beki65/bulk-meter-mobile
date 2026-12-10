@@ -40,7 +40,6 @@
     ]
   },
   "description": "",
-  "main": "analyze_imported_data.js",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/beki65/bulk-meter-mobile.git"
@@ -51,7 +50,7 @@
   "bugs": {
     "url": "https://github.com/beki65/bulk-meter-mobile/issues"
   },
-  "homepage": "https://github.com/beki65/bulk-meter-mobile#readme",
+  "homepage": ".",
   "devDependencies": {
     "nodemon": "^3.1.14"
   }
