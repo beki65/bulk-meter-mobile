@@ -16,7 +16,7 @@ const JWT_SECRET = process.env.JWT_SECRET || 'water-utility-secret-key-2026';
 
 // ============= MIDDLEWARE =============
 app.use(cors({
-  origin: ['http://localhost:3000', 'http://localhost:3001', 'http://localhost:8000'],
+    origin: ['http://localhost:3000', 'http://localhost:3001', 'http://localhost:8000', 'http://localhost', 'https://localhost', 'capacitor://localhost'],
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'Accept']
